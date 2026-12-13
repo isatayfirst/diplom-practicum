@@ -7,3 +7,6 @@ supabase/.temp
 .vercel
 next-env.d.ts
 *.tsbuildinfo
+.idea
+.worktrees/
+.agents/
