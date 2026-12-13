@@ -1,0 +1,14 @@
+{
+  "files.watcherExclude": {
+    "**/.worktrees/**": true,
+    "**/.claude/worktrees/**": true,
+    "**/.next/**": true,
+    "**/node_modules/**": true
+  },
+  "search.exclude": {
+    "**/.worktrees": true,
+    "**/.claude/worktrees": true,
+    "**/.next": true
+  },
+  "git.detectWorktrees": true
+}
