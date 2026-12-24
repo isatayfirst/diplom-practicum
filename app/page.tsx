@@ -1,11 +1,12 @@
 import { cookies } from "next/headers";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import LangSwitch from "@/components/LangSwitch";
+import BlockList from "@/components/BlockList";
+import NextStepCard from "@/components/NextStepCard";
 import ProgressBar from "@/components/ProgressBar";
-import SessionNote from "@/components/SessionNote";
 import RefreshOnReturn from "@/components/RefreshOnReturn";
-import TaskPath from "@/components/TaskPath";
+import SessionNote from "@/components/SessionNote";
+import StudentTop from "@/components/StudentTop";
 import TestList from "@/components/TestList";
 import { getHomeState, type HomeState } from "@/lib/home";
 import { getT } from "@/lib/messages";
@@ -34,9 +35,7 @@ export default async function HomePage() {
   if (!state) {
     return (
       <main id="content" tabIndex={-1} className="page">
-        <div className="page-top">
-          <LangSwitch />
-        </div>
+        <StudentTop current="home" />
         <header className="page-header">
           <h1>{t("home.title")}</h1>
         </header>
@@ -51,56 +50,58 @@ export default async function HomePage() {
     return (
       <main id="content" tabIndex={-1} className="page">
         <RefreshOnReturn />
-        <div className="page-top">
-          <LangSwitch />
-        </div>
+        <StudentTop sections={false} />
         <header className="page-header">
           <h1>{t("home.welcome")}</h1>
           <p className="lead">{t("home.controlLead")}</p>
         </header>
-        {state.tests.length > 0 ? (
-          <TestList tests={state.tests} />
-        ) : (
-          <p className="notice">{t("tests.empty")}</p>
-        )}
+        {state.tests.length > 0 ? <TestList tests={state.tests} /> : <p className="notice">{t("tests.empty")}</p>}
         <SessionNote />
       </main>
     );
   }
 
-  const { variant, tasks, solvedCount, nextOrderNo, tests } = state;
-  const first = variant === "first";
+  const { tasks, next, solvedCount, started, blocks, streak, tests } = state;
+  // Открытый тест важнее практики: он стоит выше. Закрытые и завершённые — внизу.
+  const openTests = tests.filter((test) => test.status === "open");
+  const otherTests = tests.filter((test) => test.status !== "open");
+  const nextBlock = tasks.find((task) => task.order_no === next?.orderNos[0])?.block;
 
   return (
     <main id="content" tabIndex={-1} className="page">
       <RefreshOnReturn />
-      <div className="page-top">
-        <LangSwitch />
-      </div>
+      <StudentTop current="home" />
       <header className="page-header">
-        <h1>{t(first ? "home.welcome" : "home.returningTitle")}</h1>
-        <p className="lead">{t(first ? "home.firstLead" : "home.returningLead")}</p>
+        <h1>{t(started ? "home.returningTitle" : "home.welcome")}</h1>
+        <p className="lead">{t(started ? "home.returningLead" : "home.firstLead")}</p>
       </header>
 
-      {!first && <ProgressBar solved={solvedCount} total={tasks.length} />}
+      {openTests.length > 0 && <TestList tests={openTests} />}
 
-      {nextOrderNo !== null ? (
-        <section className="next-card" aria-labelledby="next-title">
-          <p className="next-eyebrow">{t(first ? "home.startEyebrow" : "home.continueEyebrow")}</p>
-          <h2 id="next-title" className="next-title">
-            {t("home.taskNumber", { number: nextOrderNo })}
-          </h2>
-          <Link className="next-link" href={`/tasks/${nextOrderNo}`}>
-            {t("home.goToTask", { number: nextOrderNo })}
-          </Link>
-        </section>
+      {next ? (
+        <NextStepCard next={next} first={!started} />
       ) : (
-        <p className="notice">{t(tasks.length > 0 ? "home.noNext" : "home.empty")}</p>
+        <p className="notice">
+          {t(tasks.length > 0 ? "home.allDone" : "home.empty")}
+          {tasks.length > 0 && (
+            <>
+              {" "}
+              <Link href="/skills">{t("home.toSkills")}</Link>
+            </>
+          )}
+        </p>
       )}
 
-      {tests.length > 0 && <TestList tests={tests} />}
+      {started && (
+        <section className="home-progress" aria-label={t("home.progressLabel")}>
+          <ProgressBar solved={solvedCount} total={tasks.length} />
+          {streak.current > 0 && <p className="streak-line">{t("home.streak", { count: streak.current })}</p>}
+        </section>
+      )}
 
-      {tasks.length > 0 && <TaskPath tasks={tasks} nextOrderNo={nextOrderNo} />}
+      {tasks.length > 0 && <BlockList tasks={tasks} blocks={blocks} openBlock={nextBlock ?? blocks[0]?.block ?? null} />}
+
+      {otherTests.length > 0 && <TestList tests={otherTests} />}
       <SessionNote />
     </main>
   );

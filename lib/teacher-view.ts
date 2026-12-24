@@ -44,7 +44,7 @@ export function buildTestsView(data: ClassData, t: TFn): TestsView {
     const value = (kind: TestKind) => {
       const test = column(kind);
       const score = test?.scores.get(student.id);
-      return test && score !== undefined ? t("teacher.ratio", { value: score, total: test.questionCount }) : DASH;
+      return test && test.questionCount > 0 && score !== undefined ? t("teacher.ratio", { value: score, total: test.questionCount }) : DASH;
     };
     return { number: student.number, values: { pretest: value("pretest"), posttest: value("posttest") } };
   });
@@ -58,4 +58,50 @@ export function buildTestsView(data: ClassData, t: TFn): TestsView {
     rows,
     pretestAverage: pre ? formatRatio(t, average, pre.questionCount) : DASH,
   };
+}
+
+export function formatPercent(share: number | null): string {
+  return share === null ? DASH : `${Math.round(share * 100)}%`;
+}
+
+// Адрес формы назначения с уже выбранными классом, навыком и уровнем.
+export function assignHref(classCode: string, skill: string, level: number, student?: number): string {
+  const query = new URLSearchParams({ class: classCode, skill, level: String(level) });
+  if (student) query.set("student", String(student));
+  return `/teacher/assign?${query}`;
+}
+
+export type GroupRow = { group: ClassInfo["studyGroup"]; students: number; pre: string; post: string; gain: string };
+
+// Средние по группам (эксперимент и контроль) в процентах верных ответов. Прирост считается только
+// по тем, кто прошёл оба теста, иначе он сравнивал бы разных учеников.
+export function buildGroupRows(classes: { cls: ClassInfo; data: Pick<ClassData, "students" | "tests"> }[]): GroupRow[] {
+  return (["experimental", "control"] as const).map((group) => {
+    const results = classes
+      .filter((item) => item.cls.studyGroup === group)
+      .flatMap(({ data }) =>
+        data.students
+          .filter((student) => student.status === "active")
+          .map((student) => {
+            const share = (kind: TestKind) => {
+              const test = data.tests.find((item) => item.kind === kind);
+              const score = test?.scores.get(student.id);
+              return test && score !== undefined && test.questionCount > 0 ? score / test.questionCount : null;
+            };
+            return { pre: share("pretest"), post: share("posttest") };
+          }),
+      );
+    const mean = (values: number[]) => (values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : null);
+    const show = (values: number[]) => (values.length > 0 ? `${formatPercent(mean(values))} (n = ${values.length})` : DASH);
+    const pairs = results.flatMap((row) => (row.pre !== null && row.post !== null ? [row.post - row.pre] : []));
+    const gain = mean(pairs);
+    const points = gain === null ? 0 : Math.round(gain * 100);
+    return {
+      group,
+      students: results.length,
+      pre: show(results.flatMap((row) => (row.pre === null ? [] : [row.pre]))),
+      post: show(results.flatMap((row) => (row.post === null ? [] : [row.post]))),
+      gain: gain === null ? DASH : `${points > 0 ? "+" : points < 0 ? "−" : ""}${Math.abs(points)} (n = ${pairs.length})`,
+    };
+  });
 }

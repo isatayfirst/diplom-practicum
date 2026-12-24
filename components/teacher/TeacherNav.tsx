@@ -7,13 +7,15 @@ import { useT } from "@/components/LocaleProvider";
 
 export type ClassOption = { code: string; label: string; studyGroup: "experimental" | "control" };
 
+// learners: раздел только для класса с задачами, у контрольного класса его нет.
 const LINKS = [
-  { href: "/teacher", key: "teacher.nav.overview" },
-  { href: "/teacher/students", key: "teacher.nav.students" },
-  { href: "/teacher/tests", key: "teacher.nav.tests" },
+  { href: "/teacher", key: "teacher.nav.overview", learners: false },
+  { href: "/teacher/students", key: "teacher.nav.students", learners: false },
+  { href: "/teacher/assign", key: "teacher.nav.assign", learners: true },
+  { href: "/teacher/review", key: "teacher.nav.review", learners: true },
+  { href: "/teacher/tests", key: "teacher.nav.tests", learners: false },
+  { href: "/teacher/classes", key: "teacher.nav.classes", learners: false },
 ] as const;
-
-const EXPORT_LINK = { href: "/teacher/tests", hash: "#export", key: "teacher.nav.export" } as const;
 
 export default function TeacherNav({
   classes,
@@ -30,7 +32,13 @@ export default function TeacherNav({
   const search = useSearchParams();
   const [leaving, setLeaving] = useState(false);
   // Выбранный класс живёт в адресе (?class=код): страницы читают его на сервере.
-  const selected = search.get("class") ?? current ?? "";
+  // Неизвестный или архивный код страницы заменяют первым классом: список показывает то же самое.
+  const asked = search.get("class");
+  const selected = classes.some((item) => item.code === asked) ? asked! : (current ?? "");
+  const control = classes.find((item) => item.code === selected)?.studyGroup === "control";
+  // Карточка ученика при смене класса ведёт к списку: такого номера в другом классе может не быть.
+  const classPage = pathname.startsWith("/teacher/students/") ? "/teacher/students" : pathname;
+  const isCurrent = (href: string) => pathname === href || (href !== "/teacher" && pathname.startsWith(`${href}/`));
   const query = selected ? `?class=${encodeURIComponent(selected)}` : "";
 
   async function logout() {
@@ -65,7 +73,7 @@ export default function TeacherNav({
             aria-describedby="teacher-class-hint"
             className="t-select"
             value={selected}
-            onChange={(event) => router.push(`${pathname}?class=${encodeURIComponent(event.target.value)}`)}
+            onChange={(event) => router.push(`${classPage}?class=${encodeURIComponent(event.target.value)}`)}
           >
             {classes.map((item) => (
               <option key={item.code} value={item.code}>
@@ -80,12 +88,11 @@ export default function TeacherNav({
       )}
 
       <nav aria-label={t("teacher.nav.label")} className="t-nav">
-        {LINKS.map((link) => (
-          <Link key={link.href} href={`${link.href}${query}`} aria-current={pathname === link.href ? "page" : undefined}>
+        {LINKS.filter((link) => !link.learners || !control).map((link) => (
+          <Link key={link.href} href={`${link.href}${query}`} aria-current={isCurrent(link.href) ? "page" : undefined}>
             {t(link.key)}
           </Link>
         ))}
-        <Link href={`${EXPORT_LINK.href}${query}${EXPORT_LINK.hash}`}>{t(EXPORT_LINK.key)}</Link>
       </nav>
 
       {langSwitch}

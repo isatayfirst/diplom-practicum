@@ -1,13 +1,14 @@
 import "server-only";
 import { toCsv, type CsvValue } from "@/lib/csv";
-import { createServerClient } from "@/lib/tasks";
-import { fetchAll, loadTests, type ClassInfo } from "@/lib/teacher";
+import { createServerClient, fetchAll } from "@/lib/db";
+import { solvedTaskIds, skillStates } from "@/lib/mastery";
+import { loadClassData, loadTests, type ClassInfo } from "@/lib/teacher";
 import { TEST_KINDS } from "@/lib/tests";
 
-// Три файла CSV по классу. Заголовки и значения-перечисления машиночитаемые (латиница, snake_case)
+// Файлы CSV по классу. Заголовки и значения-перечисления машиночитаемые (латиница, snake_case)
 // и от языка интерфейса не зависят; от языка зависит только текст колонки `period`.
 // В файлы не попадают: личные коды, id, answer_raw и тексты выводов (answer_raw здесь даже не читается).
-export const EXPORT_KINDS = ["attempts", "tests", "students"] as const;
+export const EXPORT_KINDS = ["attempts", "skills", "tests", "students"] as const;
 export type ExportKind = (typeof EXPORT_KINDS)[number];
 
 export function isExportKind(value: string): value is ExportKind {
@@ -17,6 +18,7 @@ export function isExportKind(value: string): value is ExportKind {
 // Часть имени файла для каждого вида.
 export const EXPORT_FILE_PART: Record<ExportKind, string> = {
   attempts: "attempts",
+  skills: "skills",
   tests: "test-results",
   students: "students",
 };
@@ -44,9 +46,21 @@ async function attemptsRows(cls: ClassInfo, period: string, active: StudentRow[]
   const ids = active.map((student) => student.id);
   if (ids.length === 0) return [];
 
-  type Attempt = { id: string; student_id: string; task_id: string; is_correct: boolean | null; time_spent_ms: number | null; created_at: string };
+  type Attempt = {
+    id: string;
+    student_id: string;
+    task_id: string;
+    is_correct: boolean | null;
+    first_attempt: boolean;
+    hint_used: boolean;
+    retake: boolean;
+    error_code: string | null;
+    time_spent_ms: number | null;
+    created_at: string;
+  };
+  type Task = { id: string; order_no: number; code: string | null; skill_code: string | null; level: number | null };
   const [tasks, attempts, scores] = await Promise.all([
-    db.from("tasks_public").select("id, order_no").returns<{ id: string; order_no: number }[]>().then(({ data, error }) => {
+    db.from("tasks_public").select("id, order_no, code, skill_code, level").returns<Task[]>().then(({ data, error }) => {
       if (error) throw new Error(`tasks_public: ${error.code}`);
       return data;
     }),
@@ -54,7 +68,7 @@ async function attemptsRows(cls: ClassInfo, period: string, active: StudentRow[]
       (from, to) =>
         db
           .from("attempts")
-          .select("id, student_id, task_id, is_correct, time_spent_ms, created_at")
+          .select("id, student_id, task_id, is_correct, first_attempt, hint_used, retake, error_code, time_spent_ms, created_at")
           .in("student_id", ids)
           .order("id")
           .range(from, to)
@@ -74,6 +88,7 @@ async function attemptsRows(cls: ClassInfo, period: string, active: StudentRow[]
     ),
   ]);
 
+  const taskOf = new Map(tasks.map((task) => [task.id, task]));
   const orderNo = new Map(tasks.map((task) => [task.id, task.order_no]));
   const scoreOf = new Map(scores.map((row) => [row.attempt_id, row.score]));
   const numberOf = new Map(active.map((student) => [student.id, student.number]));
@@ -94,6 +109,7 @@ async function attemptsRows(cls: ClassInfo, period: string, active: StudentRow[]
     const key = `${attempt.student_id}|${attempt.task_id}`;
     const attemptNo = (counters.get(key) ?? 0) + 1;
     counters.set(key, attemptNo);
+    const task = taskOf.get(attempt.task_id)!;
     return [
       numberOf.get(attempt.student_id)!,
       cls.code,
@@ -104,8 +120,50 @@ async function attemptsRows(cls: ClassInfo, period: string, active: StudentRow[]
       scoreOf.get(attempt.id) ?? null,
       attempt.time_spent_ms,
       iso(attempt.created_at),
+      // Точка в «1.10» у Excel становится числом 1,1: код задачи пишется с буквой впереди.
+      task.code === null ? null : `T${task.code}`,
+      task.skill_code,
+      task.level,
+      attempt.first_attempt ? 1 : 0,
+      attempt.hint_used ? 1 : 0,
+      attempt.retake ? 1 : 0,
+      attempt.error_code,
     ];
   });
+}
+
+// Навыки: строка на «ученик × навык × уровень», у которого есть задачи.
+async function skillRows(cls: ClassInfo, period: string): Promise<CsvValue[][]> {
+  const data = await loadClassData(cls.id, cls.studyGroup);
+  return data.students
+    .filter((student) => student.status === "active")
+    .flatMap((student) => {
+      const attempts = data.attempts.filter((attempt) => attempt.student_id === student.id);
+      const hinted = new Set(data.hints.filter((hint) => hint.student_id === student.id).map((hint) => hint.task_id));
+      const solved = solvedTaskIds(attempts, data.scores);
+      return skillStates(data.tasks, attempts, data.scores).flatMap((state) =>
+        state.levels.map((level): CsvValue[] => {
+          const own = new Set(
+            data.tasks.filter((task) => task.skill_code === state.skill && task.level === level.level).map((task) => task.id),
+          );
+          return [
+            student.number,
+            cls.code,
+            period,
+            cls.studyGroup,
+            state.skill,
+            level.level,
+            level.mastered ? "mastered" : level.tried > 0 ? "learning" : "not_started",
+            level.total,
+            level.tried,
+            [...own].filter((id) => solved.has(id)).length,
+            level.credited,
+            [...own].filter((id) => hinted.has(id)).length,
+            attempts.filter((attempt) => attempt.retake && own.has(attempt.task_id)).length,
+          ];
+        }),
+      );
+    });
 }
 
 async function testRows(cls: ClassInfo, period: string, active: StudentRow[]): Promise<CsvValue[][]> {
@@ -167,8 +225,15 @@ export async function buildExport(kind: ExportKind, cls: ClassInfo, period: stri
   switch (kind) {
     case "attempts":
       return toCsv(
-        ["student_no", "class", "period", "task_no", "attempt_no", "verdict", "score", "time_ms", "created_at"],
+        ["student_no", "class", "period", "task_no", "attempt_no", "verdict", "score", "time_ms", "created_at",
+          "task_code", "skill", "level", "first_attempt", "hint_used", "retake", "error_code"],
         await attemptsRows(cls, period, active),
+      );
+    case "skills":
+      return toCsv(
+        ["student_no", "class", "period", "study_group", "skill", "level", "status", "tasks_total", "tasks_tried",
+          "tasks_solved", "first_try_correct", "hints", "retakes"],
+        await skillRows(cls, period),
       );
     case "tests":
       return toCsv(

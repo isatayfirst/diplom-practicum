@@ -1,67 +1,50 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 import StudentsTable, { type StudentView } from "@/components/teacher/StudentsTable";
 import { getT } from "@/lib/messages";
-import { listClasses, loadClassData, MAX_CLASS_SIZE, requireTeacherPage, buildCells, type ClassInfo } from "@/lib/teacher";
 import type { TFn } from "@/lib/t";
-import { DASH, lastActivity, pickClass } from "@/lib/teacher-view";
+import { buildCells, MAX_CLASS_SIZE, type ClassData } from "@/lib/teacher";
+import { loadClassPage, PageNotice } from "@/lib/teacher-page";
+import { DASH, lastActivity } from "@/lib/teacher-view";
 
 export const dynamic = "force-dynamic";
 export async function generateMetadata(): Promise<Metadata> {
   return { title: (await getT())("teacher.students.title") };
 }
 
-type Loaded =
-  | { kind: "none" }
-  | { kind: "error" }
-  | { kind: "ok"; cls: ClassInfo; students: StudentView[] };
+function toView(data: ClassData, control: boolean, t: TFn): StudentView[] {
+  const pre = data.tests.find((test) => test.kind === "pretest");
+  return data.students.map((student): StudentView => {
+    const mine = data.attempts.filter((attempt) => attempt.student_id === student.id);
+    const done = buildCells(data.tasks, mine, data.scores).cells.filter((c) => c.state === "solved" || c.state === "scored").length;
+    const score = pre?.scores.get(student.id);
+    return {
+      id: student.id,
+      number: student.number,
+      code: student.personalCode,
+      excluded: student.status === "excluded",
+      reason: student.reason,
+      pretest: pre && pre.questionCount > 0 && score !== undefined ? t("teacher.ratio", { value: score, total: pre.questionCount }) : DASH,
+      tasks: control ? null : t("teacher.ratio", { value: done, total: data.tasks.length }),
+      last: control ? null : lastActivity(t, mine),
+    };
+  });
+}
 
-async function load(code: string | undefined, t: TFn): Promise<Loaded> {
-  try {
-    const cls = pickClass(await listClasses(), code);
-    if (!cls) return { kind: "none" };
-    const data = await loadClassData(cls.id, cls.studyGroup);
-    const control = cls.studyGroup === "control";
-    const pre = data.tests.find((test) => test.kind === "pretest");
-
-    const students = data.students.map((student): StudentView => {
-      const mine = data.attempts.filter((attempt) => attempt.student_id === student.id);
-      const done = buildCells(data.tasks, mine, data.scores).cells.filter((c) => c.state === "solved" || c.state === "scored").length;
-      const score = pre?.scores.get(student.id);
-      return {
-        id: student.id,
-        number: student.number,
-        code: student.personalCode,
-        excluded: student.status === "excluded",
-        reason: student.reason,
-        pretest: pre && score !== undefined ? t("teacher.ratio", { value: score, total: pre.questionCount }) : DASH,
-        tasks: control ? null : t("teacher.ratio", { value: done, total: data.tasks.length }),
-        last: control ? null : lastActivity(t, mine),
-      };
-    });
-    return { kind: "ok", cls, students };
-  } catch (error) {
-    console.error(error);
-    return { kind: "error" };
-  }
+// Адрес сайта на карточке берётся из запроса: у предпросмотра и у рабочего сайта он свой.
+async function siteAddress(): Promise<string> {
+  const list = await headers();
+  return list.get("x-forwarded-host") ?? list.get("host") ?? "";
 }
 
 export default async function StudentsPage({ searchParams }: { searchParams: Promise<{ class?: string }> }) {
-  await requireTeacherPage();
+  const page = await loadClassPage((await searchParams).class);
+  if (page.kind !== "ok") return <PageNotice title="teacher.students.title" kind={page.kind} />;
+
   const t = await getT();
-  const state = await load((await searchParams).class, t);
-
-  if (state.kind !== "ok") {
-    return (
-      <main id="content" tabIndex={-1} className="t-main">
-        <h1>{t("teacher.students.title")}</h1>
-        <p className={state.kind === "error" ? "notice notice-error" : "notice"} role={state.kind === "error" ? "alert" : undefined}>
-          {state.kind === "error" ? t("teacher.error") : t("teacher.noClasses")}
-        </p>
-      </main>
-    );
-  }
-
-  const { cls, students } = state;
+  const { cls, data } = page;
+  const students = toView(data, cls.studyGroup === "control", t);
+  const address = await siteAddress();
   const active = students.filter((student) => !student.excluded);
 
   return (
@@ -81,36 +64,33 @@ export default async function StudentsPage({ searchParams }: { searchParams: Pro
 
       <StudentsTable
         classId={cls.id}
+        classCode={cls.code}
         students={students}
         showTasks={cls.studyGroup === "experimental"}
-        atLimit={students.length >= MAX_CLASS_SIZE}
+        freePlaces={MAX_CLASS_SIZE - students.length}
       />
 
       {students.length === 0 && <p className="notice no-print">{t("teacher.students.empty")}</p>}
       <p className="t-muted no-print">{t("teacher.students.note")}</p>
 
-      {/* Печатная версия: на экране скрыта, при печати остаётся только она. */}
+      {/* Печатная версия: карточки для разрезания. На экране скрыта, при печати остаётся только она. */}
       <section className="print-only" aria-hidden="true">
-        <h2>{t("teacher.students.printTitle", { label: cls.label })}</h2>
-        <p>
-          {t("teacher.students.classCode")}: <strong>{cls.code}</strong>
-        </p>
-        <table className="t-print-table">
-          <thead>
-            <tr>
-              <th scope="col">{t("teacher.students.col.number")}</th>
-              <th scope="col">{t("teacher.students.col.code")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {active.map((student) => (
-              <tr key={student.id}>
-                <th scope="row">{t("common.studentNumber", { number: student.number })}</th>
-                <td className="t-code">{student.code}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <ul className="t-print-cards">
+          {active.map((student) => (
+            <li key={student.id} className="t-print-card">
+              <strong>
+                {cls.label} · {t("common.studentNumber", { number: student.number })}
+              </strong>
+              <span>{address}</span>
+              <span>
+                {t("login.classLabel")}: <b className="t-code">{cls.code}</b>
+              </span>
+              <span>
+                {t("login.codeLabel")}: <b className="t-code">{student.code}</b>
+              </span>
+            </li>
+          ))}
+        </ul>
       </section>
     </main>
   );

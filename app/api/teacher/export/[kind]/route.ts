@@ -14,7 +14,7 @@ function encodeRfc5987(name: string): string {
 
 // Скачать CSV по классу: только сервер и только по cookie учителя.
 // 401 без cookie учителя; 400 неверный вид файла или нет класса; 404 неизвестный класс;
-// 403 у контрольного класса нет файла попыток (задач у него нет).
+// 403 у контрольного класса нет файлов попыток и навыков (задач у него нет).
 export async function GET(request: Request, { params }: { params: Promise<{ kind: string }> }) {
   const denied = await teacherDenied();
   if (denied) return denied;
@@ -26,7 +26,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ kind
 
     const cls = (await listClasses()).find((item) => item.code === code);
     if (!cls) return Response.json({ error: "not_found" }, { status: 404 });
-    if (kind === "attempts" && cls.studyGroup === "control") return Response.json({ error: "forbidden" }, { status: 403 });
+    if ((kind === "attempts" || kind === "skills") && cls.studyGroup === "control") return Response.json({ error: "forbidden" }, { status: 403 });
 
     const t = await getT();
     const body = await buildExport(kind, cls, t("teacher.export.periodAll"));

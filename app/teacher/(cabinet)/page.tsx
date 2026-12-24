@@ -1,83 +1,46 @@
 import type { Metadata } from "next";
-import GradeList from "@/components/teacher/GradeList";
+import Link from "next/link";
 import HeatMap from "@/components/teacher/HeatMap";
+import SkillTable from "@/components/teacher/SkillTable";
 import TestResultsTable from "@/components/teacher/TestResultsTable";
 import { getT } from "@/lib/messages";
-import {
-  buildOverview,
-  listClasses,
-  loadAnswers,
-  loadClassData,
-  requireTeacherPage,
-  type ClassInfo,
-  type GradeItem,
-  type Overview,
-} from "@/lib/teacher";
-import type { TFn } from "@/lib/t";
-import { buildTestsView, DASH, formatNumber, formatRatio, pickClass, type TestsView } from "@/lib/teacher-view";
+import { listSubmittedProjects } from "@/lib/projects";
+import type { MessageKey } from "@/lib/t";
+import { buildOverview } from "@/lib/teacher";
+import { Card, loadClassPage, PageNotice } from "@/lib/teacher-page";
+import { buildSkillReport } from "@/lib/teacher-skills";
+import { assignHref, buildTestsView, DASH, formatNumber, formatPercent, formatRatio } from "@/lib/teacher-view";
 
 export const dynamic = "force-dynamic";
 export async function generateMetadata(): Promise<Metadata> {
   return { title: (await getT())("teacher.overview.title") };
 }
 
-type Loaded =
-  | { kind: "none" }
-  | { kind: "error" }
-  | { kind: "ok"; cls: ClassInfo; overview: Overview; grade: GradeItem[]; tests: TestsView };
-
-async function load(code: string | undefined, t: TFn): Promise<Loaded> {
+async function countUnscoredProjects(studentIds: string[]): Promise<number> {
   try {
-    const cls = pickClass(await listClasses(), code);
-    if (!cls) return { kind: "none" };
-    const data = await loadClassData(cls.id, cls.studyGroup);
-    const { overview, grade } = buildOverview(data);
-    const answers = await loadAnswers(grade.map((item) => item.attemptId));
-    return {
-      kind: "ok",
-      cls,
-      overview,
-      grade: grade
-        .map((item) => ({ ...item, answer: answers.get(item.attemptId) ?? "" }))
-        // Порядок не зависит от оценки: после сохранения строка остаётся на месте, под рукой и под фокусом.
-        .sort((a, b) => a.studentNumber - b.studentNumber || a.orderNo - b.orderNo),
-      tests: buildTestsView(data, t),
-    };
+    return (await listSubmittedProjects(studentIds)).filter((project) => project.score === null).length;
   } catch (error) {
+    // Счётчик второстепенный: из-за него страница не закрывается.
     console.error(error);
-    return { kind: "error" };
+    return 0;
   }
-}
-
-function Card({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="t-card">
-      <div className="t-card-label">{label}</div>
-      <div className="t-card-value">{value}</div>
-    </div>
-  );
 }
 
 export default async function OverviewPage({ searchParams }: { searchParams: Promise<{ class?: string }> }) {
-  await requireTeacherPage();
+  const page = await loadClassPage((await searchParams).class);
+  if (page.kind !== "ok") return <PageNotice title="teacher.overview.title" kind={page.kind} />;
+
   const t = await getT();
-  const state = await load((await searchParams).class, t);
-
-  if (state.kind !== "ok") {
-    return (
-      <main id="content" tabIndex={-1} className="t-main">
-        <h1>{t("teacher.overview.title")}</h1>
-        <p className={state.kind === "error" ? "notice notice-error" : "notice"} role={state.kind === "error" ? "alert" : undefined}>
-          {state.kind === "error" ? t("teacher.error") : t("teacher.noClasses")}
-        </p>
-      </main>
-    );
-  }
-
-  const { cls, overview, grade, tests } = state;
+  const { cls, data } = page;
   const control = cls.studyGroup === "control";
-  const total = overview.orderNos.length;
+  const tests = buildTestsView(data, t);
   const post = tests.columns.find((column) => column.kind === "posttest");
+  const { overview, grade } = buildOverview(data);
+  const report = buildSkillReport(data);
+  const activeIds = data.students.filter((student) => student.status === "active").map((student) => student.id);
+  const waiting = control ? 0 : grade.filter((item) => item.score === null).length + (await countUnscoredProjects(activeIds));
+  const query = `?class=${encodeURIComponent(cls.code)}`;
+  const error = (code: string) => t(`error.${code}.name` as MessageKey);
 
   return (
     <main id="content" tabIndex={-1} className="t-main">
@@ -89,7 +52,7 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
       </header>
 
       <div className="t-cards">
-        <Card label={t("teacher.card.active")} value={String(tests.rows.length)} />
+        <Card label={t("teacher.card.active")} value={String(activeIds.length)} />
         {control ? (
           <>
             <Card label={t("teacher.card.pretestAvg")} value={tests.pretestAverage} />
@@ -97,33 +60,82 @@ export default async function OverviewPage({ searchParams }: { searchParams: Pro
           </>
         ) : (
           <>
-            <Card label={t("teacher.card.avgDone")} value={formatRatio(t, overview.avgDone, total)} />
+            <Card label={t("teacher.card.avgDone")} value={formatRatio(t, overview.avgDone, overview.tasks.length)} />
             <Card label={t("teacher.card.avgAttempts")} value={overview.avgAttempts === null ? DASH : formatNumber(overview.avgAttempts)} />
-            <Card
-              label={t("teacher.card.busiest")}
-              value={overview.busiestOrderNo === null ? DASH : t("teacher.card.taskNumber", { number: overview.busiestOrderNo })}
-            />
+            <Card label={t("teacher.card.waiting")} value={String(waiting)}>
+              {waiting > 0 && (
+                <Link className="t-link" href={`/teacher/review${query}`}>
+                  {t("teacher.card.toReview")}
+                </Link>
+              )}
+            </Card>
           </>
         )}
       </div>
 
-      {tests.rows.length === 0 ? (
+      {activeIds.length === 0 ? (
         <p className="notice">{t("teacher.empty.students")}</p>
       ) : control ? (
         <TestResultsTable view={tests} />
       ) : (
-        <HeatMap overview={overview} />
+        <>
+          <section className="t-panel" aria-labelledby="weak-title">
+            <h2 id="weak-title">{t("teacher.weak.title")}</h2>
+            {report.weakest.length === 0 ? (
+              <p className="t-muted">{t("teacher.weak.empty")}</p>
+            ) : (
+              <ul className="t-rows">
+                {report.weakest.map((row) => (
+                  <li key={row.skill} className="t-row">
+                    <div className="t-switch-text">
+                      <strong>{t(`skills.${row.skill}`)}</strong>
+                      <p className="t-muted">
+                        {t("teacher.weak.firstTry", { percent: formatPercent(row.firstTry) })}
+                        {row.topError && ` · ${t("teacher.weak.error", { error: error(row.topError) })}`}
+                      </p>
+                    </div>
+                    <Link className="t-button t-button-outline" href={assignHref(cls.code, row.skill, row.suggested)}>
+                      {t("teacher.assign.short", { level: row.suggested })}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="t-panel" aria-labelledby="help-title">
+            <h2 id="help-title">{t("teacher.help.title")}</h2>
+            <p className="t-muted">{t("teacher.help.lead")}</p>
+            {report.help.length === 0 ? (
+              <p>{t("teacher.help.empty")}</p>
+            ) : (
+              <ul className="t-rows">
+                {report.help.map((item) => (
+                  <li key={`${item.number}-${item.skill}`} className="t-row">
+                    <div className="t-switch-text">
+                      <Link className="t-link" href={`/teacher/students/${item.number}${query}`}>
+                        {t("teacher.students.one", { number: item.number })}
+                      </Link>
+                      <p className="t-muted">
+                        {t(`skills.${item.skill}`)} · {t("teacher.help.run", { count: item.run })}
+                        {item.topError && ` · ${error(item.topError)}`}
+                      </p>
+                    </div>
+                    <Link className="t-button t-button-outline" href={assignHref(cls.code, item.skill, item.level, item.number)}>
+                      {t("teacher.assign.short", { level: item.level })}
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <SkillTable rows={report.rows} students={report.students} />
+          <HeatMap overview={overview} classCode={cls.code} />
+        </>
       )}
 
       {overview.excludedCount > 0 && <p className="t-muted">{t("teacher.excludedNote", { count: overview.excludedCount })}</p>}
-
-      {!control && (
-        <section className="t-grade" aria-labelledby="grade-title">
-          <h2 id="grade-title">{t("teacher.grade.title")}</h2>
-          <p className="t-muted">{t("teacher.grade.lead")}</p>
-          {grade.length === 0 ? <p className="notice">{t("teacher.grade.empty")}</p> : <GradeList items={grade} />}
-        </section>
-      )}
     </main>
   );
 }
