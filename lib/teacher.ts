@@ -2,11 +2,13 @@ import "server-only";
 import { randomInt } from "node:crypto";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
-import { createServerClient, type AnswerType } from "@/lib/tasks";
+import { createServerClient, fetchAll } from "@/lib/db";
+import type { Level, MasteryAttempt, SkillCode } from "@/lib/mastery";
+import { taskCode, type AnswerType } from "@/lib/tasks";
 import { readTeacherSession, TEACHER_COOKIE } from "@/lib/teacher-session";
 import { TEST_KINDS, type StudyGroup, type TestKind } from "@/lib/tests";
 
-export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export { UUID } from "@/lib/uuid";
 export const MAX_CLASS_SIZE = 40;
 export const EXCLUDE_REASONS = ["moved", "class_changed", "other"] as const;
 export type ExcludeReason = (typeof EXCLUDE_REASONS)[number];
@@ -32,33 +34,29 @@ export async function teacherDenied(): Promise<Response | null> {
 
 // ---------- чтение базы ----------
 
-type DbResult<T> = { data: T[] | null; error: { code: string } | null };
+export type ClassInfo = { id: string; code: string; label: string; studyGroup: StudyGroup; active: boolean };
 
-// База отдаёт не больше 1000 строк за запрос: читаем страницами.
-export async function fetchAll<T>(
-  page: (from: number, to: number) => PromiseLike<DbResult<T>>,
-  label: string,
-): Promise<T[]> {
-  const size = 1000;
-  const rows: T[] = [];
-  for (let from = 0; ; from += size) {
-    const { data, error } = await page(from, from + size - 1);
-    if (error) throw new Error(`${label}: ${error.code}`);
-    rows.push(...(data ?? []));
-    if ((data ?? []).length < size) return rows;
-  }
-}
-
-export type ClassInfo = { id: string; code: string; label: string; studyGroup: StudyGroup };
-
-export async function listClasses(): Promise<ClassInfo[]> {
+// Все классы, включая архивные: нужны только странице «Классы».
+export async function listAllClasses(): Promise<(ClassInfo & { studentCount: number })[]> {
   const { data, error } = await createServerClient()
     .from("classes")
-    .select("id, code, label, study_group")
+    .select("id, code, label, study_group, active, students(count)")
     .order("code")
-    .returns<{ id: string; code: string; label: string; study_group: StudyGroup }[]>();
+    .returns<{ id: string; code: string; label: string; study_group: StudyGroup; active: boolean; students: { count: number }[] }[]>();
   if (error) throw new Error(`classes: ${error.code}`);
-  return data.map((row) => ({ id: row.id, code: row.code, label: row.label, studyGroup: row.study_group }));
+  return data.map((row) => ({
+    id: row.id,
+    code: row.code,
+    label: row.label,
+    studyGroup: row.study_group,
+    active: row.active,
+    studentCount: row.students[0]?.count ?? 0,
+  }));
+}
+
+// Действующие классы. Архивный класс скрыт из кабинета, и его ученики не входят на сайт.
+export async function listClasses(): Promise<ClassInfo[]> {
+  return (await listAllClasses()).filter((item) => item.active);
 }
 
 export type StudentRow = {
@@ -69,8 +67,19 @@ export type StudentRow = {
   reason: ExcludeReason | null;
 };
 
-type TaskRow = { id: string; order_no: number; answer_type: AnswerType };
-type AttemptRow = { id: string; student_id: string; task_id: string; is_correct: boolean | null; created_at: string };
+export type TaskRow = {
+  id: string;
+  order_no: number;
+  code: string | null;
+  block: number | null;
+  skill_code: SkillCode | null;
+  level: Level | null;
+  answer_type: AnswerType;
+};
+export type AttemptRow = MasteryAttempt & { student_id: string; error_code: string | null; time_spent_ms: number | null };
+const TASK_FIELDS = "id, order_no, code, block, skill_code, level, answer_type";
+const ATTEMPT_FIELDS =
+  "id, student_id, task_id, is_correct, first_attempt, hint_used, retake, error_code, time_spent_ms, created_at";
 
 export type TestColumn = {
   kind: TestKind;
@@ -85,32 +94,43 @@ export type ClassData = {
   tasks: TaskRow[];
   attempts: AttemptRow[];
   scores: Map<string, number>; // attempt_id -> оценка
+  hints: { student_id: string; task_id: string }[]; // открытые подсказки
   tests: TestColumn[];
 };
 
-export async function loadClassData(classId: string, studyGroup: StudyGroup): Promise<ClassData> {
-  const db = createServerClient();
-
-  const { data: studentData, error: studentError } = await db
+async function loadStudents(classId: string): Promise<StudentRow[]> {
+  const { data, error } = await createServerClient()
     .from("students")
     .select("id, number, personal_code, status, excluded_reason")
     .eq("class_id", classId)
     .order("number")
     .returns<{ id: string; number: number; personal_code: string; status: "active" | "excluded"; excluded_reason: ExcludeReason | null }[]>();
-  if (studentError) throw new Error(`students: ${studentError.code}`);
-  const students: StudentRow[] = studentData.map((row) => ({
+  if (error) throw new Error(`students: ${error.code}`);
+  return data.map((row) => ({
     id: row.id,
     number: row.number,
     personalCode: row.personal_code,
     status: row.status,
     reason: row.excluded_reason,
   }));
+}
+
+// Только ученики и тесты: для сравнения групп задачи и попытки не нужны.
+export async function loadClassTests(classId: string): Promise<Pick<ClassData, "students" | "tests">> {
+  const students = await loadStudents(classId);
+  return { students, tests: await loadTests(classId, students.map((student) => student.id)) };
+}
+
+export async function loadClassData(classId: string, studyGroup: StudyGroup): Promise<ClassData> {
+  const db = createServerClient();
+
+  const students = await loadStudents(classId);
   const ids = students.map((student) => student.id);
 
   const experimental = studyGroup === "experimental";
-  const [tasks, attempts, scoreRows, tests] = await Promise.all([
+  const [tasks, allAttempts, scoreRows, allHints, tests] = await Promise.all([
     experimental
-      ? db.from("tasks_public").select("id, order_no, answer_type").order("order_no").returns<TaskRow[]>().then(({ data, error }) => {
+      ? db.from("tasks_public").select(TASK_FIELDS).order("order_no").returns<TaskRow[]>().then(({ data, error }) => {
           if (error) throw new Error(`tasks_public: ${error.code}`);
           return data;
         })
@@ -120,7 +140,7 @@ export async function loadClassData(classId: string, studyGroup: StudyGroup): Pr
           (from, to) =>
             db
               .from("attempts")
-              .select("id, student_id, task_id, is_correct, created_at")
+              .select(ATTEMPT_FIELDS)
               .in("student_id", ids)
               .order("id")
               .range(from, to)
@@ -141,13 +161,30 @@ export async function loadClassData(classId: string, studyGroup: StudyGroup): Pr
           "text_scores",
         )
       : Promise.resolve([] as { attempt_id: string; score: number }[]),
+    experimental && ids.length > 0
+      ? fetchAll<{ student_id: string; task_id: string }>(
+          (from, to) =>
+            db
+              .from("hint_views")
+              .select("student_id, task_id")
+              .in("student_id", ids)
+              .order("student_id")
+              .order("task_id")
+              .range(from, to)
+              .returns<{ student_id: string; task_id: string }[]>(),
+          "hint_views",
+        )
+      : Promise.resolve([] as { student_id: string; task_id: string }[]),
     loadTests(classId, ids),
   ]);
 
+  // Попытки и подсказки по скрытым задачам в кабинет не входят.
+  const visible = new Set(tasks.map((task) => task.id));
   return {
     students,
     tasks,
-    attempts,
+    attempts: allAttempts.filter((attempt) => visible.has(attempt.task_id)),
+    hints: allHints.filter((hint) => visible.has(hint.task_id)),
     scores: new Map(scoreRows.map((row) => [row.attempt_id, row.score])),
     tests,
   };
@@ -158,7 +195,7 @@ export async function loadTests(classId: string, studentIds: string[]): Promise<
   const db = createServerClient();
   const [testRows, questions, keys, opened] = await Promise.all([
     db.from("tests").select("id, kind").returns<{ id: string; kind: TestKind }[]>(),
-    db.from("test_questions").select("id, test_id").returns<{ id: string; test_id: string }[]>(),
+    db.from("test_questions").select("id, test_id").eq("active", true).returns<{ id: string; test_id: string }[]>(),
     db.from("test_question_keys").select("question_id, correct_option").returns<{ question_id: string; correct_option: string }[]>(),
     db.from("class_tests").select("test_id, open").eq("class_id", classId).returns<{ test_id: string; open: boolean }[]>(),
   ]);
@@ -230,7 +267,7 @@ export type Cell = { state: CellState; attempts: number; score: number | null };
 export type GradeItem = {
   attemptId: string;
   studentNumber: number;
-  orderNo: number;
+  taskCode: string;
   answer: string;
   score: number | null;
 };
@@ -238,12 +275,11 @@ export type GradeItem = {
 export type HeatRow = { number: number; cells: Cell[]; done: number };
 
 export type Overview = {
-  orderNos: number[];
+  tasks: { id: string; code: string; block: number | null }[];
   rows: HeatRow[];
   excludedCount: number;
   avgDone: number | null;
   avgAttempts: number | null;
-  busiestOrderNo: number | null;
 };
 
 // Одна ячейка «ученик × задача». Вывод: учитывается последняя отправка (is_correct = null).
@@ -284,21 +320,16 @@ export function buildOverview(data: ClassData): { overview: Overview; grade: Gra
   for (const attempt of data.attempts) {
     attemptsOf.set(attempt.student_id, [...(attemptsOf.get(attempt.student_id) ?? []), attempt]);
   }
-  const textTasks = new Map(data.tasks.map((task) => [task.id, task.order_no]));
-  const taskTotals = new Map<number, number>();
+  const codeOf = new Map(data.tasks.map((task) => [task.id, taskCode(task)]));
 
   const rows = active.map((student): HeatRow => {
     const mine = attemptsOf.get(student.id) ?? [];
     const { cells, latestText } = buildCells(data.tasks, mine, data.scores);
-    cells.forEach((cell, index) => {
-      const orderNo = data.tasks[index].order_no;
-      taskTotals.set(orderNo, (taskTotals.get(orderNo) ?? 0) + cell.attempts);
-    });
     for (const [taskId, attempt] of latestText) {
       grade.push({
         attemptId: attempt.id,
         studentNumber: student.number,
-        orderNo: textTasks.get(taskId)!,
+        taskCode: codeOf.get(taskId)!,
         answer: "",
         score: data.scores.get(attempt.id) ?? null,
       });
@@ -311,23 +342,14 @@ export function buildOverview(data: ClassData): { overview: Overview; grade: Gra
   });
 
   const touched = rows.flatMap((row) => row.cells).filter((cell) => cell.attempts > 0);
-  let busiest: number | null = null;
-  let max = 0;
-  for (const [orderNo, total] of taskTotals) {
-    if (total > max) {
-      max = total;
-      busiest = orderNo;
-    }
-  }
 
   return {
     overview: {
-      orderNos: data.tasks.map((task) => task.order_no),
+      tasks: data.tasks.map((task) => ({ id: task.id, code: taskCode(task), block: task.block })),
       rows,
       excludedCount: data.students.length - active.length,
       avgDone: rows.length > 0 ? rows.reduce((sum, row) => sum + row.done, 0) / rows.length : null,
       avgAttempts: touched.length > 0 ? touched.reduce((sum, cell) => sum + cell.attempts, 0) / touched.length : null,
-      busiestOrderNo: busiest,
     },
     grade,
   };
@@ -355,13 +377,15 @@ function generateCode(): string {
 
 export type AddResult = { ok: true } | { ok: false; reason: "not_found" | "class_full" };
 
-export async function addStudent(classId: string): Promise<AddResult> {
+// Добавить сразу несколько номеров подряд. Имён сайт не знает: у ученика только номер и личный код.
+export async function addStudents(classId: string, count: number): Promise<AddResult> {
   const db = createServerClient();
   const { data: cls, error: classError } = await db.from("classes").select("id").eq("id", classId).maybeSingle();
   if (classError) throw new Error(`classes: ${classError.code}`);
   if (!cls) return { ok: false, reason: "not_found" };
 
   // Номер или код могли занять одновременно: при нарушении уникальности пробуем снова.
+  // Вставка одним запросом: либо добавлены все, либо никто.
   for (let attempt = 0; attempt < 6; attempt += 1) {
     const { data: numbers, error } = await db
       .from("students")
@@ -369,16 +393,52 @@ export async function addStudent(classId: string): Promise<AddResult> {
       .eq("class_id", classId)
       .returns<{ number: number }[]>();
     if (error) throw new Error(`students: ${error.code}`);
-    if (numbers.length >= MAX_CLASS_SIZE) return { ok: false, reason: "class_full" };
+    if (numbers.length + count > MAX_CLASS_SIZE) return { ok: false, reason: "class_full" };
 
-    const next = numbers.reduce((max, row) => Math.max(max, row.number), 0) + 1;
-    const { error: insertError } = await db
-      .from("students")
-      .insert({ class_id: classId, number: next, personal_code: generateCode() });
+    const last = numbers.reduce((max, row) => Math.max(max, row.number), 0);
+    const { error: insertError } = await db.from("students").insert(
+      Array.from({ length: count }, (_, index) => ({ class_id: classId, number: last + index + 1, personal_code: generateCode() })),
+    );
     if (!insertError) return { ok: true };
     if (insertError.code !== "23505") throw new Error(`students: ${insertError.code}`);
   }
   throw new Error("students: could not allocate number and code");
+}
+
+// Код класса ученик набирает руками: только латиница, цифры и дефис, всегда заглавные.
+export const CLASS_CODE = /^[A-Z0-9][A-Z0-9-]{1,15}$/;
+export const MAX_LABEL_LENGTH = 40;
+
+export type CreateClassResult = { ok: true; code: string } | { ok: false; reason: "code_taken" };
+
+export async function createClass(fields: { code: string; label: string; studyGroup: StudyGroup; count: number }): Promise<CreateClassResult> {
+  const { data, error } = await createServerClient()
+    .from("classes")
+    .insert({ code: fields.code, label: fields.label, study_group: fields.studyGroup, active: true })
+    .select("id")
+    .single<{ id: string }>();
+  if (error?.code === "23505") return { ok: false, reason: "code_taken" };
+  if (error) throw new Error(`classes: ${error.code}`);
+  if (fields.count > 0) await addStudents(data.id, fields.count);
+  return { ok: true, code: fields.code };
+}
+
+// Архив вместо удаления: данные остаются, класс можно вернуть.
+export async function setClassActive(classId: string, active: boolean): Promise<boolean> {
+  const { data, error } = await createServerClient().from("classes").update({ active }).eq("id", classId).select("id");
+  if (error) throw new Error(`classes: ${error.code}`);
+  return data.length === 1;
+}
+
+export async function restoreStudent(studentId: string): Promise<boolean> {
+  const { data, error } = await createServerClient()
+    .from("students")
+    .update({ status: "active", excluded_reason: null })
+    .eq("id", studentId)
+    .eq("status", "excluded")
+    .select("id");
+  if (error) throw new Error(`students: ${error.code}`);
+  return data.length === 1;
 }
 
 export async function excludeStudent(studentId: string, reason: ExcludeReason): Promise<boolean> {
@@ -400,7 +460,7 @@ export async function saveScore(attemptId: string, score: number): Promise<Score
     .from("attempts")
     .select("id, student_id, task_id, is_correct, created_at")
     .eq("id", attemptId)
-    .maybeSingle<AttemptRow>();
+    .maybeSingle<Pick<AttemptRow, "id" | "student_id" | "task_id" | "is_correct" | "created_at">>();
   if (error) throw new Error(`attempts: ${error.code}`);
   if (!attempt) return { ok: false, reason: "not_found" };
 
@@ -443,7 +503,8 @@ export async function setTestOpen(classId: string, kind: TestKind, open: boolean
     const { count, error: countError } = await db
       .from("test_questions")
       .select("id", { count: "exact", head: true })
-      .eq("test_id", test.id);
+      .eq("test_id", test.id)
+      .eq("active", true);
     if (countError) throw new Error(`test_questions: ${countError.code}`);
     if (!count) return { ok: false, reason: "no_questions" };
   }

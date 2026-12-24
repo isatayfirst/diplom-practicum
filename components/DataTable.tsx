@@ -8,10 +8,11 @@ type DataTableProps = {
   caption: string;
   columns: string[];
   rows: string[][];
+  source: { href: string; host: string; date: string | null } | null;
 };
 
 // Отметки помогают ученику не сбиться в строках. Они живут только в браузере.
-export default function DataTable({ id, caption, columns, rows }: DataTableProps) {
+export default function DataTable({ id, caption, columns, rows, source }: DataTableProps) {
   const t = useT();
   const captionId = useId();
   const [marked, setMarked] = useState<ReadonlySet<number>>(new Set());
@@ -75,6 +76,16 @@ export default function DataTable({ id, caption, columns, rows }: DataTableProps
           </tbody>
         </table>
       </div>
+      {source && (
+        <p className="table-source">
+          {t("task.source")}{" "}
+          <a href={source.href} target="_blank" rel="noopener noreferrer">
+            {source.host}
+            <span className="visually-hidden"> {t("task.sourceNewTab")}</span>
+          </a>
+          {source.date && ` · ${t("task.sourceDate", { date: source.date })}`}
+        </p>
+      )}
     </section>
   );
 }

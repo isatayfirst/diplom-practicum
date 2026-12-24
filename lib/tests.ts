@@ -1,5 +1,5 @@
 import "server-only";
-import { createServerClient } from "@/lib/tasks";
+import { createServerClient } from "@/lib/db";
 import { InactiveStudentError } from "@/lib/students";
 
 export type StudyGroup = "experimental" | "control";
@@ -52,7 +52,7 @@ export async function getTestSummaries(
   const db = createServerClient();
   const [tests, questions, opened, sessions, answers] = await Promise.all([
     db.from("tests").select("id, kind").returns<{ id: string; kind: TestKind }[]>(),
-    db.from("test_questions").select("id, test_id").returns<{ id: string; test_id: string }[]>(),
+    db.from("test_questions").select("id, test_id").eq("active", true).returns<{ id: string; test_id: string }[]>(),
     db
       .from("class_tests")
       .select("test_id, open")
@@ -131,6 +131,7 @@ export async function getTestState(
       .from("test_questions")
       .select("id, position, statement_kk, options")
       .eq("test_id", test.id)
+      .eq("active", true)
       .order("position")
       .returns<TestQuestion[]>(),
     db

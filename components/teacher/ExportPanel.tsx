@@ -14,9 +14,9 @@ export default async function ExportPanel({
 }) {
   const t = await getT();
   const query = `?class=${encodeURIComponent(classCode)}`;
-  // У контрольного класса попыток задач нет: файла попыток для него не бывает.
+  // У контрольного класса попыток задач нет: файлов попыток и навыков для него не бывает.
   const files = [
-    ...(studyGroup === "experimental" ? ([["attempts", "teacher.export.attempts"]] as const) : []),
+    ...(studyGroup === "experimental" ? ([["attempts", "teacher.export.attempts"], ["skills", "teacher.export.skills"]] as const) : []),
     ["tests", "teacher.export.tests"],
     ["students", "teacher.export.students"],
   ] as const;

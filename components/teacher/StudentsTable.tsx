@@ -1,8 +1,10 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
 import ConfirmDialog from "@/components/teacher/ConfirmDialog";
+import { postJson } from "@/components/teacher/post";
 import { useT } from "@/components/LocaleProvider";
 
 export type StudentView = {
@@ -21,19 +23,24 @@ type Reason = (typeof REASONS)[number];
 
 export default function StudentsTable({
   classId,
+  classCode,
   students,
   showTasks,
-  atLimit,
+  freePlaces,
 }: {
   classId: string;
+  classCode: string;
   students: StudentView[];
   showTasks: boolean;
-  atLimit: boolean;
+  freePlaces: number; // сколько номеров ещё можно добавить
 }) {
   const t = useT();
   const router = useRouter();
   const [adding, setAdding] = useState(false);
-  const [addError, setAddError] = useState<string | null>(null);
+  const [count, setCount] = useState("1");
+  const [addError, setAddError] = useState<"count" | "full" | "error" | null>(null);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const [restoreError, setRestoreError] = useState(false);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [target, setTarget] = useState<StudentView | null>(null);
   const [reason, setReason] = useState<Reason>("moved");
@@ -64,22 +71,31 @@ export default function StudentsTable({
     };
   }, [menuFor]);
 
-  async function addStudent() {
+  const atLimit = freePlaces <= 0;
+
+  async function addStudents() {
+    if (!/^\d+$/.test(count) || Number(count) < 1 || Number(count) > freePlaces) {
+      setAddError("count");
+      return;
+    }
     setAdding(true);
     setAddError(null);
-    try {
-      const response = await fetch("/api/teacher/students", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ classId }),
-      });
-      if (response.ok) router.refresh();
-      else setAddError(response.status === 409 ? "full" : "error");
-    } catch {
-      setAddError("error");
-    } finally {
-      setAdding(false);
-    }
+    const result = await postJson("/api/teacher/students", { classId, count: Number(count) });
+    setAdding(false);
+    if (result.ok) {
+      setCount("1");
+      router.refresh();
+    } else setAddError(result.status === 409 ? "full" : "error");
+  }
+
+  async function restore(studentId: string) {
+    if (restoring) return;
+    setRestoring(studentId);
+    setRestoreError(false);
+    const result = await postJson("/api/teacher/students/restore", { studentId });
+    setRestoring(null);
+    if (result.ok || result.status === 404) router.refresh();
+    else setRestoreError(true);
   }
 
   async function exclude() {
@@ -111,16 +127,39 @@ export default function StudentsTable({
         <button type="button" className="t-button t-button-outline" onClick={() => window.print()}>
           {t("teacher.students.print")}
         </button>
-        <button ref={addButton} type="button" className="t-button t-button-solid" onClick={() => !(adding || atLimit) && addStudent()} aria-disabled={adding || atLimit || undefined}>
-          {adding ? t("teacher.students.adding") : t("teacher.students.add")}
-        </button>
+        <form
+          className="t-add"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!adding && !atLimit) void addStudents();
+          }}
+        >
+          <label htmlFor={`${tableId}-count`}>{t("teacher.students.addCount")}</label>
+          <input
+            id={`${tableId}-count`}
+            className="t-select t-count"
+            inputMode="numeric"
+            autoComplete="off"
+            value={count}
+            aria-invalid={addError === "count"}
+            onChange={(event) => setCount(event.target.value)}
+          />
+          <button ref={addButton} type="submit" className="t-button t-button-solid" aria-disabled={adding || atLimit || undefined}>
+            {adding ? t("teacher.students.adding") : t("teacher.students.add")}
+          </button>
+        </form>
       </div>
-      <div className="t-live" role="alert">
-        {addError !== null && (
-          <p className="notice notice-error">
-            {addError === "full" ? t("teacher.students.full", { max: 40 }) : t("teacher.students.addError")}
+      <div className="t-live no-print" role="alert">
+        {(addError !== null || atLimit) && (
+          <p className={addError === null ? "notice" : "notice notice-error"}>
+            {addError === "error"
+              ? t("teacher.students.addError")
+              : addError === "count" && !atLimit
+                ? t("teacher.students.countError", { max: freePlaces })
+                : t("teacher.students.full", { max: 40 })}
           </p>
         )}
+        {restoreError && <p className="notice notice-error">{t("teacher.saveError")}</p>}
       </div>
 
       <div
@@ -148,7 +187,15 @@ export default function StudentsTable({
               const open = menuFor === student.id;
               return (
                 <tr key={student.id} className={student.excluded ? "t-row-muted" : undefined} data-student-number={student.number}>
-                  <th scope="row">№{student.number}</th>
+                  <th scope="row">
+                    {student.excluded ? (
+                      t("common.studentNumber", { number: student.number })
+                    ) : (
+                      <Link className="t-link" href={`/teacher/students/${student.number}?class=${encodeURIComponent(classCode)}`}>
+                        {t("common.studentNumber", { number: student.number })}
+                      </Link>
+                    )}
+                  </th>
                   <td className="t-code">{student.code}</td>
                   <td>
                     <span className={student.excluded ? "t-pill t-pill-warn" : "t-pill t-pill-ok"}>
@@ -160,6 +207,17 @@ export default function StudentsTable({
                   {showTasks && <td className="t-num">{student.tasks}</td>}
                   {showTasks && <td className="t-muted">{student.last}</td>}
                   <td className="t-actions">
+                    {student.excluded && (
+                      <button
+                        type="button"
+                        className="t-link t-link-button"
+                        aria-label={t("teacher.students.restoreLabel", { number: student.number })}
+                        aria-disabled={restoring === student.id || undefined}
+                        onClick={() => void restore(student.id)}
+                      >
+                        {t("teacher.students.restore")}
+                      </button>
+                    )}
                     {!student.excluded && (
                       <span className="t-menu" data-row-menu>
                         <button
@@ -189,7 +247,7 @@ export default function StudentsTable({
                                 setReason("moved");
                                 setExcludeError(false);
                                 lastTargetId.current = student.id;
-                setTarget(student);
+                                setTarget(student);
                               }}
                             >
                               {t("teacher.students.excludeAction")}

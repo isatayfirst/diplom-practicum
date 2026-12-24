@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { getT } from "@/lib/messages";
 import type { TFn } from "@/lib/t";
 import type { Cell, Overview } from "@/lib/teacher";
@@ -34,9 +35,11 @@ function wordText(t: TFn, cell: Cell): string {
 
 // Карта: цветная таблица для глаз и та же таблица словами для чтения с экрана.
 // Цвет не единственный признак: в цветной ячейке есть знак, в текстовой версии слова.
-export default async function HeatMap({ overview }: { overview: Overview }) {
+export default async function HeatMap({ overview, classCode }: { overview: Overview; classCode: string }) {
   const t = await getT();
-  const total = overview.orderNos.length;
+  const total = overview.tasks.length;
+  // Блоки отделены линией: в 30 столбцах иначе не найти нужный.
+  const edge = (index: number) => index > 0 && overview.tasks[index].block !== overview.tasks[index - 1].block;
   return (
     <section className="t-heat" aria-labelledby="heat-title">
       <h2 id="heat-title">{t("teacher.heat.caption")}</h2>
@@ -47,9 +50,9 @@ export default async function HeatMap({ overview }: { overview: Overview }) {
           <thead>
             <tr>
               <th scope="col">{t("teacher.heat.student")}</th>
-              {overview.orderNos.map((orderNo) => (
-                <th scope="col" key={orderNo}>
-                  {orderNo}
+              {overview.tasks.map((task, index) => (
+                <th scope="col" key={task.id} className={edge(index) ? "t-block-edge" : undefined}>
+                  {task.code}
                 </th>
               ))}
               <th scope="col">{t("teacher.heat.done")}</th>
@@ -60,7 +63,7 @@ export default async function HeatMap({ overview }: { overview: Overview }) {
               <tr key={row.number}>
                 <th scope="row">{t("common.studentNumber", { number: row.number })}</th>
                 {row.cells.map((cell, index) => (
-                  <td key={overview.orderNos[index]} className={`t-cell t-cell-${cell.state}`}>
+                  <td key={overview.tasks[index].id} className={`t-cell t-cell-${cell.state}${edge(index) ? " t-block-edge" : ""}`}>
                     {shortText(t, cell)}
                   </td>
                 ))}
@@ -88,9 +91,9 @@ export default async function HeatMap({ overview }: { overview: Overview }) {
             <thead>
               <tr>
                 <th scope="col">{t("teacher.heat.student")}</th>
-                {overview.orderNos.map((orderNo) => (
-                  <th scope="col" key={orderNo}>
-                    {t("home.taskNumber", { number: orderNo })}
+                {overview.tasks.map((task) => (
+                  <th scope="col" key={task.id}>
+                    {t("home.taskNumber", { number: task.code })}
                   </th>
                 ))}
                 <th scope="col">{t("teacher.heat.done")}</th>
@@ -99,10 +102,14 @@ export default async function HeatMap({ overview }: { overview: Overview }) {
             <tbody>
               {overview.rows.map((row) => (
                 <tr key={row.number} data-student-number={row.number}>
-                  <th scope="row">{t("common.studentNumber", { number: row.number })}</th>
+                  <th scope="row">
+                    <Link className="t-link" href={`/teacher/students/${row.number}?class=${encodeURIComponent(classCode)}`}>
+                      {t("common.studentNumber", { number: row.number })}
+                    </Link>
+                  </th>
                   {row.cells.map((cell, index) => (
                     <td
-                      key={overview.orderNos[index]}
+                      key={overview.tasks[index].id}
                       data-state={cell.state}
                       data-attempts={cell.attempts}
                       data-score={cell.score ?? ""}

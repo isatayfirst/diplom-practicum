@@ -1,29 +1,20 @@
 import "server-only";
-import { createServerClient, type AnswerType } from "@/lib/tasks";
+import type { ErrorCode, KeyFields } from "@/lib/check";
+import { createServerClient } from "@/lib/db";
 
-export type Verdict = "correct" | "incorrect" | "invalid_format" | "teacher";
+type AnswerKey = KeyFields & { id: string; explain_kk: string | null };
 
-export const MAX_TEXT_LENGTH = 2000;
-
-type AnswerKey = {
-  id: string;
-  answer_type: AnswerType;
-  options: string[] | null;
-  correct_value: number | null;
-  tolerance: number | null;
-  correct_option: string | null;
-};
-
-// Эталоны читаются только здесь. Наружу уходит лишь вердикт.
+// Эталоны читаются только здесь. Наружу уходят вердикт, код типичной ошибки
+// и, после верного ответа, объяснение. Скрытые задачи недоступны.
 export async function getAnswerKey(orderNo: number): Promise<AnswerKey | null> {
   const { data, error } = await createServerClient()
     .from("tasks")
-    .select("id, answer_type, options, correct_value, tolerance, correct_option")
+    .select("id, answer_type, options, correct_value, tolerance, correct_option, option_errors, wrong_values, explain_kk")
     .eq("order_no", orderNo)
+    .eq("active", true)
     .returns<AnswerKey[]>()
     .maybeSingle();
 
-  // В сообщение идёт только код ошибки: текст базы может цитировать данные запроса.
   if (error) throw new Error(`tasks: ${error.code}`);
   return data;
 }
@@ -35,49 +26,64 @@ type Attempt = {
   // null: вывод, его оценивает учитель.
   is_correct: boolean | null;
   time_spent_ms: number | null;
+  error_code: ErrorCode | null;
 };
 
+// Признаки «первая», «с подсказкой», «перепрохождение» ставит триггер в базе.
 export async function recordAttempt(attempt: Attempt): Promise<void> {
   const { error } = await createServerClient().from("attempts").insert(attempt);
   if (error) throw new Error(`attempts: ${error.code}`);
 }
 
-// Только да или нет: текст вывода в страницу задачи не попадает.
-export async function hasSubmittedText(studentId: string, taskId: string): Promise<boolean> {
-  const { count, error } = await createServerClient()
-    .from("attempts")
-    .select("id", { count: "exact", head: true })
-    .eq("student_id", studentId)
-    .eq("task_id", taskId)
-    .is("is_correct", null);
+export type TaskProgress = {
+  solved: boolean;
+  textSent: boolean;
+  // подсказка видна сразу, если ученик её уже открывал
+  hint: string | null;
+  // объяснение — только если задача уже решена
+  explain: string | null;
+};
 
-  if (error) throw new Error(`attempts: ${error.code}`);
-  return (count ?? 0) > 0;
+export async function getTaskProgress(studentId: string, taskId: string): Promise<TaskProgress> {
+  const db = createServerClient();
+  const [attempts, opened, texts] = await Promise.all([
+    db
+      .from("attempts")
+      .select("is_correct")
+      .eq("student_id", studentId)
+      .eq("task_id", taskId)
+      .order("is_correct", { ascending: false, nullsFirst: false })
+      .returns<{ is_correct: boolean | null }[]>(),
+    db.from("hint_views").select("task_id").eq("student_id", studentId).eq("task_id", taskId).maybeSingle(),
+    db.from("tasks").select("hint_kk, explain_kk").eq("id", taskId).maybeSingle<{ hint_kk: string | null; explain_kk: string | null }>(),
+  ]);
+  for (const [name, result] of Object.entries({ attempts, opened, texts })) {
+    if (result.error) throw new Error(`${name}: ${result.error.code}`);
+  }
+  const solved = attempts.data!.some((row) => row.is_correct === true);
+  return {
+    solved,
+    textSent: attempts.data!.some((row) => row.is_correct === null),
+    hint: opened.data ? (texts.data?.hint_kk ?? null) : null,
+    explain: solved ? (texts.data?.explain_kk ?? null) : null,
+  };
 }
 
-function parseNumber(answer: string): number | null {
-  const text = answer.trim();
-  if (!/^[+-]?(\d+([.,]\d*)?|[.,]\d+)$/.test(text)) return null;
-  const value = Number(text.replace(",", "."));
-  return Number.isFinite(value) ? value : null;
-}
+// Открыть подсказку: сначала запись в базу, потом текст. Без записи подсказка не показывается.
+export async function openHint(studentId: string, orderNo: number): Promise<string | null> {
+  const db = createServerClient();
+  const { data, error } = await db
+    .from("tasks")
+    .select("id, hint_kk")
+    .eq("order_no", orderNo)
+    .eq("active", true)
+    .maybeSingle<{ id: string; hint_kk: string | null }>();
+  if (error) throw new Error(`tasks: ${error.code}`);
+  if (!data?.hint_kk) return null;
 
-export function checkAnswer(key: AnswerKey, answer: unknown): Verdict {
-  if (typeof answer !== "string") return "invalid_format";
-
-  if (key.answer_type === "text") {
-    const valid = answer.trim() !== "" && answer.length <= MAX_TEXT_LENGTH;
-    return valid ? "teacher" : "invalid_format";
-  }
-
-  if (key.answer_type === "choice") {
-    if (!key.options?.includes(answer)) return "invalid_format";
-    return answer === key.correct_option ? "correct" : "incorrect";
-  }
-
-  const value = parseNumber(answer);
-  if (value === null) return "invalid_format";
-  // Округление убирает шум двоичных дробей: 2,26 − 2,25 должно быть ровно 0,01.
-  const difference = Number(Math.abs(value - Number(key.correct_value)).toFixed(9));
-  return difference <= (key.tolerance ?? 0) ? "correct" : "incorrect";
+  const { error: saveError } = await db
+    .from("hint_views")
+    .upsert({ student_id: studentId, task_id: data.id }, { onConflict: "student_id,task_id", ignoreDuplicates: true });
+  if (saveError) throw new Error(`hint_views: ${saveError.code}`);
+  return data.hint_kk;
 }

@@ -32,6 +32,8 @@ docs/           при необходимости
 AGENTS.md DESIGN.md BACKEND.md ARCHITECTURE.md ROADMAP.md SESSIONS.md   (корень)
 ```
 
+Модули шага 11: `lib/mastery.ts` (правило освоения, без базы), `lib/check.ts` (сравнение ответа с ключом), `lib/project-rules.ts` (проверка «своих данных»). Первые два покрыты `tests/` и поэтому не импортируют `@/`. Общие обёртки доступа: `lib/student-api.ts`, `lib/teacher-api.ts`, `lib/learner-page.ts`, `lib/teacher-page.tsx`.
+
 ## Принципы
 - Минимум зависимостей, ничего лишнего.
 - Тексты только в `messages/*.json`.
@@ -58,6 +60,7 @@ npm run dev
 
 ```bash
 npm run lint
+npm test
 npm run build
 npm run start
 ```
